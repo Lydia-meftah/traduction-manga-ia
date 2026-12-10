@@ -1,62 +1,68 @@
-# Traduction manga / webtoon — pipeline IA
+# traduction-manga-ia
 
-Application locale qui traduit un chapitre (coréen, anglais, japonais, chinois
-vers le français) **sans abîmer le dessin**, puis le met en forme et le publie.
-Elle tourne entièrement sur le PC (127.0.0.1, protégée par mot de passe) et
-s'appuie sur un GPU NVIDIA pour les modèles de vision.
+**Pipeline de localisation manga / webtoon** — traduit une page (coréen, anglais, japonais, chinois → français) **sans abîmer le dessin**, en chaînant plusieurs modèles spécialisés. Projet personnel, tourne en local sur GPU.
 
-Ce dépôt documente l'**architecture** du projet au niveau conception (pas de code
-ni de secret) : c'est un exemple d'orchestration d'une chaîne IA multi-étapes et
-multi-fournisseurs.
+> Vitrine technique. L'application complète (interface FastAPI, récupération et mise en ligne) reste privée ; ce dépôt documente l'architecture et l'orchestration du pipeline.
 
-> Projet personnel de R&D. L'implémentation tourne en local (GPU) ; ce dépôt en
-> présente la conception.
+## Le pipeline
 
-## Chaîne de traitement
+```mermaid
+flowchart LR
+    A[Page source] --> B[Détection<br/>RT-DETR-v2]
+    B --> C[OCR<br/>EasyOCR]
+    C --> D[Traduction contextuelle<br/>LLM + glossaire]
+    D --> E[Effacement<br/>LaMa / repeinte]
+    E --> F[Lettrage<br/>adapté à la bulle]
+    F --> G[Export WebP]
+```
 
-1. **Détection** — un détecteur spécialisé bande dessinée (RT-DETR-v2, entraîné
-   sur des milliers de pages manga / webtoon / comics) repère chaque bulle, le
-   texte dans les bulles et le texte hors bulle ; un OCR (EasyOCR) extrait les
-   lignes exactes et leur langue.
-2. **Effacement (inpainting)** — une bulle unie est repeinte avec sa couleur
-   exacte ; le texte posé sur le dessin est reconstruit par un modèle LaMa
-   affiné sur un grand corpus manga / anime, sur le GPU local.
-3. **Traduction** — un LLM reçoit la page entière (pour saisir qui parle, le ton,
-   le contexte) et le glossaire de la série, puis renvoie les traductions en JSON.
-4. **Lettrage** — le français épouse la forme réelle de la bulle (lignes plus
-   courtes en haut et en bas), avec une taille de police homogène sur la page.
-5. **Relecture / correction** — une interface liste chaque bulle (texte d'origine
-   relu + traduction) ; on corrige ou on ignore une zone, puis on re-lettre la
-   page instantanément, sans rappeler le LLM.
-6. **Publication** — les pages validées sont poussées vers le dépôt du site, qui
-   se redéploie tout seul.
+## Les choix techniques (et le pourquoi)
 
-## Glossaire par série
+**Détection — RT-DETR-v2 spécialisé BD.** Un détecteur affiné sur ~11 000 pages de manga / webtoon / comics repère séparément les bulles, le texte *dans* les bulles et le texte *hors* bulle (onomatopées, narration). Un détecteur générique confond ces catégories ; les distinguer conditionne tout le reste — quoi traduire, quoi effacer, quoi laisser intact. EasyOCR extrait ensuite les lignes exactes.
 
-Un glossaire par série garde la cohérence d'un chapitre à l'autre : noms propres,
-termes imposés, et notes de style (tutoiement, honorifiques). Il est enrichi au
-fil des chapitres et passé en contexte au LLM.
+**Effacement — deux stratégies.** Une bulle unie est repeinte avec sa couleur de fond exacte (aucune trace). Le texte posé *sur le dessin* est reconstruit par **LaMa** (inpainting), affiné sur ~300 000 images manga / anime pour reconstruire un fond cohérent plutôt que du flou. Sur GPU.
 
-## Évolution visée : multi-fournisseurs + modèle maison
+**Traduction — le contexte avant tout.** Le LLM ne reçoit pas des bulles isolées mais **la page entière** : qui parle, le ton, l'enchaînement — plus un **glossaire par série** (noms propres, honorifiques, choix de style) respecté d'un chapitre à l'autre. Bascule automatique entre modèles quand l'un est saturé.
 
-Aujourd'hui la traduction passe par un moteur choisi en configuration (Gemini par
-défaut, avec bascule automatique entre modèles Gemini quand l'un sature ; Claude
-en option payante pour la meilleure qualité). L'objectif est d'ouvrir cette couche
-à plusieurs fournisseurs (Gemini, OpenAI, Anthropic, Mistral) **et** à un modèle
-maison local spécialisé, derrière une interface commune. Détail dans
-[ARCHITECTURE.md](ARCHITECTURE.md).
+**Lettrage — le français épouse la bulle.** Le texte traduit est remis en forme selon la géométrie *réelle* de chaque bulle (lignes plus courtes en haut et en bas), avec une taille de police homogène sur la page. Les très longues bandes webtoon sont découpées à l'export **sans jamais couper une bulle en deux**.
 
-## Pourquoi c'est un projet data / IA intéressant
+## Architecture logicielle
 
-- Orchestration d'une chaîne multi-étapes (vision, OCR, inpainting, NLP) avec
-  reprise possible à chaque étape.
-- Couche LLM unifiée, déjà tolérante aux pannes (bascule de modèles, gestion de
-  quota, reprise), à étendre en vraie abstraction multi-fournisseurs.
-- Boucle d'amélioration : les corrections de relecture forment un corpus propre au
-  style du projet, réutilisable pour affiner un modèle maison.
+Package modulaire, une responsabilité par fichier :
 
-## Stack & modèles
+| Module | Rôle |
+|---|---|
+| `detect` | détection des zones (RT-DETR-v2) + OCR |
+| `inpaint` | effacement / reconstruction du fond (LaMa) |
+| `translate` | appel LLM contextuel + glossaire de série |
+| `typeset` | lettrage adapté à la forme de la bulle |
+| `pipeline` | orchestration page par page, jobs persistés |
 
-`RT-DETR-v2` (détection) · `EasyOCR` · `LaMa` (inpainting) · LLM multi-fournisseurs
-(`Gemini`, `Claude` ; cible : OpenAI / Mistral + modèle maison local) · `Python` ·
-GPU NVIDIA
+Chaque chapitre est un *job* persisté (reprise possible). Correction humaine dans la boucle : on peut relire / éditer une bulle et **re-lettrer instantanément, sans rappeler le LLM**.
+
+## Extrait — l'orchestration (`pipeline.py`)
+
+```python
+# Pour chaque page : détection → traduction contextuelle → effacement → lettrage
+for k, p in enumerate(pages):
+    img = np.asarray(Image.open(self.dir / "orig" / p["orig"]).convert("RGB"))
+
+    blocks = detect.detect_blocks(img, lang)          # bulles + texte (RT-DETR-v2 + OCR)
+    if blocks:
+        translate.translate_page(                     # le LLM voit la page entière + le glossaire
+            img, blocks, lang, slug,
+            f"Chapitre {self.data.get('chapitre', '?')}, page {p['n']}/{n}.",
+        )
+
+    todo = [b for b in blocks if translate.should_render(b)]
+    clean = inpaint.inpaint(img, todo)                # effacement : repeinte unie ou LaMa
+    for b in todo:
+        b.area, b.dark_bg = typeset.find_area(clean, b)
+
+    self._render_page(p, clean)                       # lettrage + export WebP
+    self.save()
+```
+
+## Stack
+
+Python · PyTorch (GPU) · RT-DETR-v2 · EasyOCR · LaMa (inpainting) · LLM (Gemini / Claude) · Pillow · NumPy · FastAPI
